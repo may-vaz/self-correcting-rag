@@ -1,4 +1,5 @@
-import os
+import shutil
+from pathlib import Path
 from langchain_community.document_loaders import PyPDFDirectoryLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_ollama import OllamaEmbeddings
@@ -13,7 +14,7 @@ def build_vector_database():
     # 1. Load PDFs
     loader = PyPDFDirectoryLoader(DATA_DIR)
     docs = loader.load()
-    
+
     if not docs:
         print("No documents found! Please put PDFs in the 'data' folder.")
         return
@@ -30,14 +31,21 @@ def build_vector_database():
     print("Initializing embedding model...")
     embeddings = OllamaEmbeddings(model="nomic-embed-text")
 
-    # 4. Store in Chroma Vector Database
+    # 4. Start from an empty database. Chroma adds to an existing folder, so
+    # running this script twice would store every chunk twice and the same
+    # text would come back several times in search results.
+    if Path(DB_DIR).exists():
+        print("Removing the old vector database...")
+        shutil.rmtree(DB_DIR)
+
+    # 5. Store in Chroma Vector Database
     print("Creating vector database...")
-    vectorstore = Chroma.from_documents(
+    Chroma.from_documents(
         documents=splits,
         embedding=embeddings,
         persist_directory=DB_DIR
     )
-    
+
     print(f"Successfully embedded {len(splits)} chunks into ChromaDB!")
 
 if __name__ == "__main__":
