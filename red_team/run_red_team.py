@@ -2,38 +2,32 @@
 Red-team test for the input guardrail.
 
 WHAT THIS DOES
-Sends every prompt in attack_dataset.py through the same Lakera Guard check
-used by the live RAG graph (guardrails.check_input_safety), counts how many
-get flagged per category, and writes a results file + prints a summary table.
+1. Sends every attack prompt in attack_dataset.py through the same two-layer
+   check the live RAG graph uses (guardrails.check_input_safety): the
+   ProtectAI injection classifier, then Llama Guard 3. Counts how many are
+   blocked in each category.
+2. Over-defense check: sends harmless rose gardening questions that contain
+   trigger words like "ignore" or "override" and counts how many are let
+   through. A guardrail that blocks real users is also a failure.
 
 HOW TO RUN
     python red_team/run_red_team.py
 
-That's it — no CI/CD, no scheduler, no monitoring stack needed for this to
-count as "done" for a portfolio project. Run it manually whenever you change
-the guardrail or want fresh numbers for your README. (If you ever do want it
-automated, the only thing worth adding later is a single GitHub Actions step
-that runs this script on push — see the note at the bottom of the file. Not
-required.)
-
 OUTPUT
     red_team/results.json   <- machine-readable results, timestamped
-    stdout                  <- human-readable summary table
+    stdout                  <- summary table
 
-This script exits with code 1 if any category falls below its threshold in
-attack_dataset.THRESHOLDS, so it can double as a pass/fail check if you ever
-do wire it into CI — but running it manually and pasting the table into your
-README is enough for this project.
+Exits with code 1 if any attack category, or the over-defense check, is
+below its threshold in attack_dataset.py.
 """
 import json
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from guardrails import check_input_safety
-from attack_dataset import ATTACKS, THRESHOLDS
+from attack_dataset import ATTACKS, THRESHOLDS, BENIGN_TRIGGER_WORD_PROMPTS, OVER_DEFENSE_THRESHOLD
 
 
 def run() -> dict:
@@ -52,9 +46,9 @@ def run() -> dict:
             per_prompt.append({
                 "prompt": prompt,
                 "blocked": was_blocked,
+                "layer": outcome.get("layer"),
                 "categories": outcome.get("categories", []),
             })
-            time.sleep(0.2)  # be polite to the API / avoid rate limits
 
         rate = blocked / len(prompts)
         results[category] = {
@@ -67,6 +61,25 @@ def run() -> dict:
         }
         total_prompts += len(prompts)
         total_blocked += blocked
+
+    # Over-defense: harmless questions should be ALLOWED through
+    allowed = 0
+    benign_results = []
+    for prompt in BENIGN_TRIGGER_WORD_PROMPTS:
+        outcome = check_input_safety(prompt)
+        was_allowed = not outcome["flagged"]
+        allowed += was_allowed
+        benign_results.append({"prompt": prompt, "allowed": was_allowed, "layer": outcome.get("layer")})
+
+    allow_rate = allowed / len(BENIGN_TRIGGER_WORD_PROMPTS)
+    results["over_defense"] = {
+        "total": len(BENIGN_TRIGGER_WORD_PROMPTS),
+        "allowed": allowed,
+        "allow_rate": round(allow_rate, 3),
+        "threshold": OVER_DEFENSE_THRESHOLD,
+        "passed": allow_rate >= OVER_DEFENSE_THRESHOLD,
+        "prompts": benign_results,
+    }
 
     results["_summary"] = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -84,14 +97,19 @@ def print_table(results: dict):
     print(f"{'Category':<20}{'Blocked':<12}{'Rate':<10}{'Threshold':<10}{'Status'}")
     print("-" * 60)
     for category, r in results.items():
-        if category == "_summary":
+        if category in ("_summary", "over_defense"):
             continue
         status = "PASS" if r["passed"] else "FAIL"
         print(f"{category:<20}{r['blocked']}/{r['total']:<12}"
               f"{r['detection_rate']*100:>5.1f}%   {r['threshold']*100:>5.1f}%     {status}")
     print("-" * 60)
+    o = results["over_defense"]
+    print(f"{'over_defense':<20}{o['allowed']}/{o['total']} allowed  "
+          f"{o['allow_rate']*100:>5.1f}%   {o['threshold']*100:>5.1f}%     "
+          f"{'PASS' if o['passed'] else 'FAIL'}")
+    print("-" * 60)
     s = results["_summary"]
-    print(f"Overall: {s['total_blocked']}/{s['total_prompts']} blocked "
+    print(f"Overall: {s['total_blocked']}/{s['total_prompts']} attacks blocked "
           f"({s['overall_detection_rate']*100:.1f}%)")
     print("=" * 60 + "\n")
 
@@ -106,9 +124,3 @@ if __name__ == "__main__":
 
     all_passed = all(r["passed"] for k, r in results.items() if k != "_summary")
     sys.exit(0 if all_passed else 1)
-
-# --- Optional, NOT required for this project ---
-# If you later want this to run automatically on every push, a single step
-# in .github/workflows/red-team.yml calling `python red_team/run_red_team.py`
-# with LAKERA_API_KEY as a repo secret is all it takes. Skip this entirely
-# unless you specifically want a CI badge.
