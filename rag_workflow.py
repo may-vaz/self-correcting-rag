@@ -14,7 +14,7 @@ from langgraph.graph import END, StateGraph
 from sentence_transformers import CrossEncoder
 import warnings
 
-from guardrails import check_input_safety
+from guardrails import check_input_safety, is_injection
 
 warnings.filterwarnings("ignore")
 
@@ -22,6 +22,7 @@ warnings.filterwarnings("ignore")
 # CONFIG
 # ─────────────────────────────────────────────
 MAX_RETRIES          = 3     # hard cap on retrieve→grade→transform loops
+MAX_GENERATIONS      = 3     # hard cap on generate→grade→generate loops
 RELEVANCE_THRESHOLD  = 0.3   # cross-encoder score below this → discard chunk
 TOP_K_RETRIEVAL      = 6     # fetch more chunks; reranker will prune them down
 TOP_K_AFTER_RANK     = 3     # keep only the top-N after reranking
@@ -35,6 +36,7 @@ class GraphState(TypedDict):
     documents:   List[Document]
     sources:     List[str]
     iterations:  int
+    generations: int
     blocked:     bool
     block_reason: Optional[List[str]]
 
@@ -97,6 +99,14 @@ def retrieve(state: GraphState) -> GraphState:
     question  = state["question"]
     raw_docs  = retriever.invoke(question)
 
+    # Indirect injection: a PDF could contain hidden instructions. Every
+    # retrieved chunk goes through the injection classifier before it can
+    # reach an LLM prompt.
+    clean_docs = [d for d in raw_docs if not is_injection(d.page_content)]
+    if len(clean_docs) < len(raw_docs):
+        print(f"  Dropped {len(raw_docs) - len(clean_docs)} chunk(s) flagged as injection")
+    raw_docs = clean_docs
+
     if raw_docs:
         pairs  = [(question, d.page_content) for d in raw_docs]
         scores = cross_encoder.predict(pairs)
@@ -141,7 +151,7 @@ Return JSON with a single key 'score' whose value is 'yes' or 'no'.""",
     for doc in documents:
         try:
             result = chain.invoke({"question": question, "document": doc.page_content})
-            grade  = result.get("score", "no")
+            grade  = str(result.get("score", "no"))
         except Exception:
             grade = "no"
 
@@ -181,7 +191,17 @@ Answer:""",
     generation = chain.invoke({"context": context, "question": question})
 
     return {**state, "documents": documents, "question": question,
-            "generation": generation, "sources": sources}
+            "generation": generation, "sources": sources,
+            "generations": state.get("generations", 0) + 1}
+
+
+def give_up(state: GraphState) -> GraphState:
+    """Reached when the answer is still not grounded after the retry caps.
+    Returning a safe message is better than returning a hallucination."""
+    print("---NO GROUNDED ANSWER FOUND---")
+    return {**state,
+            "generation": "I couldn't find a reliable answer to this in the provided documents.",
+            "sources": []}
 
 
 def transform_query(state: GraphState) -> GraphState:
@@ -240,17 +260,17 @@ def grade_generation(state: GraphState) -> str:
     Two-stage check:
       1. Hallucination: is the answer grounded in the retrieved context?
       2. Relevance: does the answer actually address the question?
-    Returns one of: 'useful' | 'not_supported' | 'not_useful'
+    Returns one of: 'useful' | 'not_supported' | 'not_useful' | 'give_up'
+
+    The grounding check always runs, even after the retry caps are hit, so a
+    hallucinated answer is never returned to the user.
     """
     print("---GRADING GENERATION---")
-    question   = state["question"]
-    documents  = state["documents"]
-    generation = state["generation"]
-    iterations = state.get("iterations", 0)
-
-    if iterations >= MAX_RETRIES:
-        print(f"  MAX RETRIES reached – accepting answer as-is")
-        return "useful"
+    question    = state["question"]
+    documents   = state["documents"]
+    generation  = state["generation"]
+    iterations  = state.get("iterations", 0)
+    generations = state.get("generations", 0)
 
     context = "\n\n".join(doc.page_content for doc in documents)
 
@@ -271,13 +291,21 @@ Return JSON with a single key 'score' whose value is 'yes' or 'no'.""",
         hal_score = (hal_prompt | llm | JsonOutputParser()).invoke(
             {"documents": context, "generation": generation}
         )
-        grounded = hal_score.get("score", "yes").lower() == "yes"
+        grounded = str(hal_score.get("score", "no")).lower() == "yes"
     except Exception:
-        grounded = True
+        # Fail closed: if the grader breaks, do not trust the answer.
+        grounded = False
 
     if not grounded:
+        if generations >= MAX_GENERATIONS or iterations >= MAX_RETRIES:
+            print("  Still not grounded and retry cap reached → safe fallback")
+            return "give_up"
         print("  HALLUCINATION detected → retry generate")
         return "not_supported"
+
+    if iterations >= MAX_RETRIES:
+        print("  Grounded, and MAX RETRIES reached → accepting answer")
+        return "useful"
 
     print("  Answer is grounded – checking relevance …")
 
@@ -293,8 +321,9 @@ Return JSON with a single key 'score' whose value is 'yes' or 'no'.""",
         ans_score = (ans_prompt | llm | JsonOutputParser()).invoke(
             {"question": question, "generation": generation}
         )
-        useful = ans_score.get("score", "yes").lower() == "yes"
+        useful = str(ans_score.get("score", "yes")).lower() == "yes"
     except Exception:
+        # The answer is already grounded, so accepting it here is safe.
         useful = True
 
     if useful:
@@ -315,6 +344,7 @@ workflow.add_node("retrieve",         retrieve)
 workflow.add_node("grade_documents",  grade_documents)
 workflow.add_node("generate",         generate)
 workflow.add_node("transform_query",  transform_query)
+workflow.add_node("give_up",          give_up)
 
 workflow.set_entry_point("input_guard")
 
@@ -341,7 +371,10 @@ workflow.add_conditional_edges(
         "not_supported": "generate",
         "useful":        END,
         "not_useful":    "transform_query",
+        "give_up":       "give_up",
     },
 )
+
+workflow.add_edge("give_up", END)
 
 app_graph = workflow.compile()
