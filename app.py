@@ -2,7 +2,7 @@ from rag_workflow import app_graph
 
 def run_query(user_query: str) -> dict:
     """Run a single query through the RAG graph and return the final state."""
-    inputs = {"question": user_query, "iterations": 0}
+    inputs = {"question": user_query, "iterations": 0, "generations": 0}
     final_state = {}
 
     for output in app_graph.stream(inputs):
@@ -29,7 +29,7 @@ def main():
             print("=" * 60)
 
             if state.get("blocked"):
-                print("\n🛑 BLOCKED BY INPUT GUARDRAIL")
+                print("\n BLOCKED BY INPUT GUARDRAIL")
                 print(f"   Reason: {state.get('block_reason')}")
             else:
                 print("\nANSWER:")
